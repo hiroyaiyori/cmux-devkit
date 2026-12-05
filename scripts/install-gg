@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+# Git Graph is an independently maintained dependency. Pin the tested version.
+rev=b19253ed196705728c628efeafe3012dd81a02b1
+dst="$HOME/.local/share/cmux-devkit"
+mkdir -p "$dst"
+if ! command -v nix >/dev/null; then
+    PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH"
+    export PATH
+fi
+command -v python3 >/dev/null || { echo 'Install Python 3 on the SSH host' >&2; exit 1; }
+command -v git >/dev/null || { echo 'Install Git on the SSH host' >&2; exit 1; }
+command -v nix >/dev/null || { echo 'Install Nix on the SSH host to enable Git Graph' >&2; exit 1; }
+if [ -e "$dst/gg" ] && [ ! -L "$dst/gg" ]; then echo "Existing directory at $dst/gg" >&2; exit 1; fi
+nix --extra-experimental-features 'nix-command flakes' build --out-link "$dst/gg" "github:hiroyaiyori/gg/$rev"
+"$dst/gg/bin/gg" version

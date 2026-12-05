@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+usage() { echo "Usage: ./setup [SSH_HOST]"; }
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
+if [[ $# -gt 1 || ( $# == 1 && ( -z $1 || $1 == -* ) ) ]]; then usage >&2; exit 2; fi
+[[ $(uname -s) == Darwin ]] || { echo 'Run setup on your Mac' >&2; exit 1; }
+src=$(cd "$(dirname "$0")" && pwd)
+if ! xcrun --find swiftc >/dev/null 2>&1; then echo 'Run xcode-select --install, then rerun setup.' >&2; exit 1; fi
+if [[ ! -d /Applications/cmux.app && ! -d "$HOME/Applications/cmux.app" ]] && ! command -v cmux >/dev/null; then
+    command -v brew >/dev/null || { echo 'Install cmux from https://cmux.com/docs or install Homebrew.' >&2; exit 1; }
+    brew tap manaflow-ai/cmux
+    brew install --cask cmux
+fi
+"$src/build-macos"
+app="$HOME/Applications/cmux DevKit.app"
+cli="$app/Contents/Resources/devkit/cli.py"
+if [[ $# == 1 ]]; then
+    /usr/bin/python3 "$cli" allow "$1"
+    ssh -T -o ClearAllForwardings=yes -- "$1" sh -s < "$src/scripts/install-gg"
+    ssh -T -o ClearAllForwardings=yes -- "$1" 'set -eu; d="$HOME/.local/share/cmux-devkit"; t=$(mktemp "$d/action.XXXXXXXX"); if cat > "$t" && chmod 700 "$t" && mv -f "$t" "$d/action"; then exit 0; else rm -f "$t"; exit 1; fi' < "$src/scripts/action"
+fi
+client=$(/usr/bin/python3 "$cli" client)
+/usr/bin/python3 "$src/scripts/configure-actions.py" "$HOME/.config/cmux/cmux.json" "$client"
+open -g -b com.cmuxterm.app
+"$app/Contents/MacOS/DevKit" --stop-running
+open -g "$app"
+cmux_cli=$(command -v cmux || true)
+if [[ -z "$cmux_cli" ]]; then cmux_cli=/Applications/cmux.app/Contents/Resources/bin/cmux; fi
+"$cmux_cli" reload-config >/dev/null 2>&1 || true
+echo 'cmux DevKit installed. Reload cmux settings (Cmd+Shift+,).'
+if [[ $# == 1 ]]; then printf 'In cmux, run: cmux ssh %q\n' "$1"; fi

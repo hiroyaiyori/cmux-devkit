@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+src=$(cd "$(dirname "$0")" && pwd)
+apps=${1:-"$HOME/Applications"}
+mkdir -p "$apps"
+stage=$(mktemp -d "$apps/.cmux-devkit-build.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app="$stage/cmux DevKit.app"
+target="$apps/cmux DevKit.app"
+if [[ -e "$target" || -L "$target" ]]; then
+  if [[ -L "$target" || $(plutil -extract CFBundleIdentifier raw -o - "$target/Contents/Info.plist") != io.github.hiroyaiyori.cmux-devkit ]]; then
+    echo "Another app exists at $target" >&2; exit 1
+  fi
+fi
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/devkit"
+cp "$src/macos/Info.plist" "$app/Contents/"
+cp "$src"/devkit/*.py "$app/Contents/Resources/devkit/"
+xcrun swiftc -O -target "$(uname -m)-apple-macos14.0" -module-cache-path "$stage/modules" "$src"/macos/*.swift -o "$app/Contents/MacOS/DevKit"
+codesign --sign - --force "$app"
+ditto "$app" "$target"
+codesign --verify --strict "$target"

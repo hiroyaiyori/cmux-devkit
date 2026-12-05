@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Remote end of an SSH stdio connection to one Mac; no TCP port is opened."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import select
+import socket
+import stat
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+
+def runtime():
+    directory = Path(tempfile.gettempdir()) / ("cmux-devkit-" + str(os.getuid()))
+    if len(os.fsencode(directory)) + 40 > 100:
+        directory = Path("/tmp") / ("cmux-devkit-" + str(os.getuid()))
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("Invalid devkit runtime directory")
+    return directory
+
+
+def listen(directory, ident):
+    target = directory / (ident + ".sock")
+    with open(directory / (ident + ".lock"), "a") as lock, socket.socket(socket.AF_UNIX) as server:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if target.exists():
+            target.unlink()
+        server.bind(str(target))
+        server.listen(4)
+        print(json.dumps({"ready": True}), flush=True)
+        try:
+            while True:
+                ready = select.select([sys.stdin.buffer, server], [], [])[0]
+                if sys.stdin.buffer in ready and not os.read(sys.stdin.fileno(), 1):
+                    return
+                if server not in ready:
+                    continue
+                conn, _ = server.accept()
+                with conn:
+                    conn.settimeout(3)
+                    try:
+                        with conn.makefile("rb") as f:
+                            line = f.readline(32769)
+                        if 0 < len(line) <= 32768:
+                            data = json.loads(line)
+                            if isinstance(data, dict) and data.get("action") in ("graph", "preview"):
+                                print(json.dumps(data), flush=True)
+                                conn.sendall(b"OK\n")
+                    except (OSError, ValueError):
+                        pass
+        finally:
+            target.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--client")
+    parser.add_argument("--palette", action="store_true")
+    parser.add_argument("action", choices=["listen", "preview", "graph"])
+    parser.add_argument("path", nargs="?")
+    args = parser.parse_args()
+    directory = runtime()
+    if args.client and not re.fullmatch("[0-9a-f]{32}", args.client):
+        raise ValueError("Invalid client ID")
+    if args.action == "listen":
+        if not args.client:
+            raise ValueError("Missing client ID")
+        return listen(directory, args.client)
+    candidates = [directory / (args.client + ".sock")] if args.client else list(directory.glob("*.sock"))
+    live = []
+    try:
+        for path in candidates:
+            conn = socket.socket(socket.AF_UNIX)
+            try:
+                conn.settimeout(4)
+                conn.connect(str(path))
+                live.append(conn)
+            except OSError:
+                conn.close()
+        if len(live) != 1:
+            raise ValueError("Open cmux DevKit on your Mac; if several Macs are connected use --client ID")
+        # Never evaluate terminal selections as shell commands.
+        request = {"action": args.action, "workspace": os.getenv("CMUX_WORKSPACE_ID", ""),
+                   "tui_workspace": os.getenv("CMUX_TUI_WORKSPACE_ID", ""),
+                   "request": uuid.uuid4().hex}
+        if args.path:
+            request["path"] = os.path.abspath(os.path.expanduser(args.path))
+        elif args.action == "graph" and not args.palette:
+            request["path"] = os.getcwd()
+        live[0].sendall(json.dumps(request).encode() + b"\n")
+        live[0].shutdown(socket.SHUT_WR)
+        if live[0].recv(32) != b"OK\n":
+            raise RuntimeError("Mac did not accept the request")
+    finally:
+        for conn in live:
+            conn.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, RuntimeError) as exc:
+        sys.exit(str(exc))
