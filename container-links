@@ -2,20 +2,44 @@
 """Install container preview links for a cmux SSH destination."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
+import uuid
 
 root = Path(__file__).resolve().parent
 sys.path.insert(0, str(root / "devkit"))
 from transport import ssh
+from cmux_api import Cmux
+from container_click import bind
+from cli import STATE
 
+os.umask(0o077)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("ssh_host")
 parser.add_argument("container", help="running Docker container name or ID")
-parser.add_argument("--claude-root", help="container directory under which Claude Code should offer preview links")
+rules = parser.add_mutually_exclusive_group()
+rules.add_argument("--claude-root", help="container directory under which Claude Code should offer preview links")
+rules.add_argument("--disable-claude-root", help="disable this installer’s previous Claude rule in a container directory")
+parser.add_argument("--click-root", help="resolve relative paths from the DevKit preview menu inside this container directory")
+parser.add_argument("--workspace", help="cmux SSH workspace UUID to bind (default: active workspace)")
+parser.add_argument("--native-only", action="store_true", help="register native command-click without starting the Mac menu helper")
 args = parser.parse_args()
+if args.workspace and not args.click_root:
+    parser.error("--workspace requires --click-root")
+if args.native_only and not args.click_root:
+    parser.error("--native-only requires --click-root")
+if args.click_root:
+    if not Path(args.click_root).is_absolute():
+        parser.error("--click-root needs an absolute container directory")
+    try:
+        workspace, host, _ = Cmux().context(args.workspace)
+    except (RuntimeError, OSError, ValueError) as exc:
+        sys.exit(str(exc))
+    if host != args.ssh_host:
+        parser.error("Select the cmux workspace for this SSH host or specify its UUID with --workspace")
 # Install the host entry point atomically, then send the container-side script on stdin.
 bootstrap = """
 import json, os, pathlib, sys, tempfile
@@ -29,7 +53,19 @@ import subprocess
 sys.exit(subprocess.run([sys.executable,str(p/'bridge.py'),*sys.argv[1:]],input=guest.encode()).returncode)
 """
 payload = [(root / "devkit/container_bridge.py").read_text(), (root / "scripts/cmux-link").read_text()]
-command = ssh(args.ssh_host) + ["python3 -c " + shlex.quote(bootstrap) + " " + shlex.quote(args.container)]
-if args.claude_root:
-    command[-1] += " " + shlex.quote(args.claude_root)
-sys.exit(subprocess.run(command, input=json.dumps(payload), text=True).returncode)
+options = dict(container=args.container, claude_root=args.claude_root, click_root=args.click_root,
+               disable_claude_root=args.disable_claude_root,
+               workspace=uuid.UUID(workspace["id"]).hex if args.click_root else None)
+command = ssh(args.ssh_host) + [shlex.join(["python3", "-c", bootstrap, "--install", json.dumps(options)])]
+result = subprocess.run(command, input=json.dumps(payload), stdout=subprocess.PIPE, text=True)
+if result.returncode or not args.click_root:
+    print(result.stdout, end="")
+    sys.exit(result.returncode)
+messages, _, registration = result.stdout.rstrip().rpartition("\n")
+details = json.loads(registration)
+print(messages)
+bind(STATE, workspace["id"], host, details["container"], args.click_root, details["port"], details["key"])
+if not args.native_only:
+    subprocess.run([str(root / "build-macos")], check=True)
+    subprocess.run([str(root / "scripts/start-helper")], check=True)
+print("DevKit 版 cmux ではこのワークスペースのパスを ⌘クリックで開けます。")
