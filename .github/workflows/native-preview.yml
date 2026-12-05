@@ -52,6 +52,7 @@ jobs:
           trap 'hdiutil detach "$PWD/cmux-release"' EXIT
           test "$(plutil -extract CFBundleShortVersionString raw cmux-release/cmux.app/Contents/Info.plist)" = 0.65.2
           install -m 755 cmux-release/cmux.app/Contents/Resources/bin/cmux-tui cmux-tui
+          plutil -extract CMUXRemoteDaemonManifestJSON raw cmux-release/cmux.app/Contents/Info.plist > cmuxd-manifest.json
           echo "CMUX_TUI_CLIENT_LOCAL=$PWD/cmux-tui" >> "$GITHUB_ENV"
       - name: Build tagged cmux
         working-directory: upstream
@@ -61,6 +62,8 @@ jobs:
           ./scripts/setup.sh
           export CMUX_DEV_BACKEND_MODE=local CMUX_DERIVED_DATA="$RUNNER_TEMP/devkit-derived"
           ./scripts/reload.sh --tag devkit-preview --build-only
+      - name: Test the DevKit registration and preview handlers
+        run: python3 -m unittest discover -s tests -q
       - name: Package the Apple Silicon app
         shell: bash
         run: |
@@ -74,14 +77,19 @@ jobs:
           plist="$app/Contents/Info.plist"
           test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.cmuxterm.app.debug.devkit.preview
           python3 - "$plist" <<'PY'
-          import os, pathlib, plistlib, sys
+          import json, os, pathlib, plistlib, sys
           path = pathlib.Path(sys.argv[1])
           info = plistlib.loads(path.read_bytes())
-          env = info.get("LSEnvironment", {})
+          env = info.setdefault("LSEnvironment", {})
           for key, value in list(env.items()):
               if isinstance(value, str) and any(loc in value for loc in (os.environ["HOME"], os.environ["RUNNER_TEMP"])):
                   del env[key]
           env["CMUX_SOCKET_MODE"] = "cmuxOnly"
+          env.pop("CMUX_REMOTE_DAEMON_ALLOW_LOCAL_BUILD", None)
+          manifest = (pathlib.Path(os.environ["RUNNER_TEMP"]) / "cmuxd-manifest.json").read_text().strip()
+          if json.loads(manifest)["releaseTag"] != "v0.65.2.2":
+              raise ValueError("Unexpected remote daemon release")
+          info["CMUXRemoteDaemonManifestJSON"] = manifest
           path.write_bytes(plistlib.dumps(info))
           PY
           codesign --force --sign - --preserve-metadata=identifier,entitlements,flags "$app"
