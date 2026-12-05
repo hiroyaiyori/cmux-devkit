@@ -40,6 +40,23 @@ class Cmux:
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired):
             return None
 
+    def workspace_for_host(self, host):
+        # Pin both discovery and creation to the caller's window.
+        initial = self.call("list-workspaces")
+        window = initial["window_id"]
+
+        def matches(result):
+            return [ws["id"] for ws in result["workspaces"]
+                    if (ws.get("remote") or {}).get("enabled") and ws["remote"].get("destination") == host]
+
+        ids = matches(initial)
+        if not ids:
+            self.call("ssh", host, "--window", window, "--no-focus", plain=True)
+            ids = matches(self.call("list-workspaces", "--window", window))
+        if len(ids) != 1:
+            raise RuntimeError("対象を特定できません。list-workspaces で確認し、--workspace で UUID を指定してください")
+        return ids[0]
+
     def context(self, requested=None):
         tree = self.tree()
         wanted = requested or tree["active"]["workspace_id"]
