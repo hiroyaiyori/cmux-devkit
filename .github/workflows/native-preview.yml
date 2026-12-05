@@ -40,6 +40,19 @@ jobs:
           "$RUNNER_TEMP/zig-tools/bin/python" -c 'from importlib.metadata import distribution; print(distribution("ziglang").locate_file("ziglang"))' >> "$GITHUB_PATH"
           xcodebuild -version
           xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Use the terminal client shipped in the official 0.65.2 release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output cmux.dmg https://github.com/manaflow-ai/cmux/releases/download/v0.65.2.2/cmux-macos.dmg
+          echo '18e8848e19d4e08ff0aefb30f180fdb3eafb3f32f0b361394351a58e505d397f  cmux.dmg' | shasum -a 256 -c -
+          mkdir cmux-release
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/cmux-release" cmux.dmg
+          trap 'hdiutil detach "$PWD/cmux-release"' EXIT
+          test "$(plutil -extract CFBundleShortVersionString raw cmux-release/cmux.app/Contents/Info.plist)" = 0.65.2
+          install -m 755 cmux-release/cmux.app/Contents/Resources/bin/cmux-tui cmux-tui
+          echo "CMUX_TUI_CLIENT_LOCAL=$PWD/cmux-tui" >> "$GITHUB_ENV"
       - name: Build tagged cmux
         working-directory: upstream
         shell: bash
