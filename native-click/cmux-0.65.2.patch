@@ -1,0 +1,50 @@
+--- a/Sources/RemoteTerminalFilePreviewCoordinator.swift
++++ b/Sources/RemoteTerminalFilePreviewCoordinator.swift
+@@ -68,6 +68,15 @@
+         let attemptID = workspace.remoteTerminalAttemptIDsBySurfaceId[sourcePanelID]
+         let tuiAttemptID = workspace.sshTuiConnectionAttemptID
+         let projectionResource = SurfaceCatalog.shared.projectionIncludingPendingRestore(forPanel: sourcePanelID)?.resource
++        // Use the container root only for workspace bindings installed on this Mac.
++        let binding = WorkspacePathPreview.load(workspace: workspace.id, destination: configuration.destination)
++        let previewURL = binding.flatMap { binding -> URL? in
++            let host = String(configuration.destination.split(separator: "@").last ?? "")
++            let paths = RemoteTerminalPathResolver().candidates(
++                tokens: tokens, workingDirectory: binding.root, homeDirectory: nil, remoteHost: host
++            )
++            return binding.url(workspace: workspace.id, paths: paths)
++        }
+         let task = Task { [weak self, weak workspace, weak panel, weak sourceSurface] in
+             defer {
+                 if self?.tasks[sourcePanelID]?.id == requestID {
+@@ -75,7 +84,8 @@
+                 }
+             }
+             do {
+-                let localURL = try await withThrowingTaskGroup(of: URL.self) { group in
++                let targetURL: URL = try await withThrowingTaskGroup(of: URL.self) { group in
++                    if let previewURL { return previewURL }
+                     group.addTask { try await loader.load(tokens: tokens, workingDirectory: directory) }
+                     group.addTask {
+                         // A genuine transfer deadline, not a delay used to synchronize UI state.
+@@ -105,10 +115,20 @@
+                     #endif
+                     return
+                 }
++                if previewURL != nil {
++                    guard let pane = workspace.paneId(forPanelId: sourcePanelID),
++                          workspace.newBrowserSurface(inPane: pane, url: targetURL, focus: true,
++                                                      bypassInsecureHTTPHostOnce: "localhost",
++                                                      allowsExternalBrowserFallback: false) != nil else {
++                        NSSound.beep()
++                        return
++                    }
++                    return
++                }
+                 let opened = CommandClickFileOpenRouter.openInCmux(
+                     workspace: workspace,
+                     sourcePanelId: sourcePanelID,
+-                    filePath: localURL.path,
++                    filePath: targetURL.path,
+                     defaults: self.defaults
+                 )
+                 #if DEBUG
