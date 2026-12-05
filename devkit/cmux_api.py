@@ -15,13 +15,16 @@ class Cmux:
                     self.binary = str(cli)
                     break
 
-    def call(self, *args, raw=False):
+    def call(self, *args, raw=False, plain=False):
         if not self.binary:
             raise RuntimeError("cmux CLI が見つかりません")
-        proc = subprocess.run([self.binary, "--json", "--id-format", "uuids", *args],
+        flags = [] if plain else ["--json", "--id-format", "uuids"]
+        proc = subprocess.run([self.binary, *flags, *args],
                               capture_output=True, text=True, timeout=12, env=dict(os.environ, CMUX_QUIET="1"))
         if proc.returncode:
             raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "cmux CLI failed")
+        if plain:
+            return proc.stdout
         return proc.stdout.strip() if raw else json.loads(proc.stdout)
 
     def tree(self):
@@ -67,5 +70,13 @@ class Viewer:
                     if surface["id"] in pins:
                         self.api.call("focus-panel", "--panel", surface["id"], "--workspace", self.workspace, raw=True)
                         return surface["id"]
-        result = self.api.call("open", str(path), "--workspace", self.workspace, "--focus", "true")
+        # A menu-bar/Services process has no caller pane. Always choose a pane
+        # inside the requested workspace, including when another window is key.
+        ws, _, _ = self.api.context(self.workspace)
+        panes = ws["panes"]
+        pane = next((p for p in panes if p.get("focused")), None) or next(iter(panes), None)
+        if pane is None:
+            raise RuntimeError("表示先のペインが見つかりません")
+        result = self.api.call("open", str(path), "--workspace", self.workspace,
+                               "--pane", pane["id"], "--focus", "true")
         return result["opened"][0]["payload"]["surface_id"]

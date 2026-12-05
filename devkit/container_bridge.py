@@ -1,12 +1,15 @@
 """Serve only published container files on the SSH host's loopback interface."""
+import base64
 import fcntl
 import hashlib
+import hmac
 import http.server
 from html import escape
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -89,6 +92,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(403)
             return
         url = urlsplit(self.path)
+        if url.path.startswith("/open/v1/"):
+            self.open_clicked_path(url)
+            return
         req = parse_target(url)
         if req is None:
             self.send_error(404)
@@ -102,6 +108,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.slots.release()
 
     do_GET = do_HEAD = handle_file
+
+    def open_clicked_path(self, url):
+        match = re.fullmatch(r"/open/v1/([0-9a-f]{32})/([A-Za-z0-9_-]{1,32768})/([0-9a-f]{64})", url.path)
+        if not match or url.query or url.netloc or self.command != "GET":
+            self.send_error(404)
+            return
+        workspace, ticket, signature = match.groups()
+        try:
+            key = (self.server.click_keys / workspace).read_bytes()
+        except FileNotFoundError:
+            self.send_error(403, "Register this container workspace again")
+            return
+        paths = verify_click(key, ticket, signature)
+        if paths is None:
+            self.send_error(403, "Click expired or invalid; click the path again")
+            return
+        if not self.server.slots.acquire(blocking=False):
+            self.send_error(503, "Preview bridge is busy")
+            return
+        try:
+            result = subprocess.run(self.server.publisher, input=json.dumps(paths), capture_output=True,
+                                    text=True, timeout=18)
+            if result.returncode == 3:
+                self.send_error(404, "No supported file or directory at the clicked container path")
+                return
+            if result.returncode:
+                self.send_error(502, "Container unavailable")
+                return
+            target = urlsplit(result.stdout.strip())
+            if (target.scheme != "http" or target.netloc != f"localhost:{self.server.server_port}"
+                    or target.fragment or target.query or not parse_target(target._replace(netloc=""))):
+                self.send_error(502, "Invalid container preview response")
+                return
+            # Relative redirect preserves cmux's proxied origin, including its local port.
+            self.send_response(303)
+            self.send_header("Location", target.path)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            self.send_error(502, "Container preview unavailable")
+        finally:
+            self.server.slots.release()
+
 
     def proxy(self, request):
         request.update(method=self.command, range=self.headers.get("Range"),
@@ -193,6 +244,24 @@ def atomic_write(path, data):
     os.replace(f.name, path)
 
 
+def verify_click(key, ticket, signature):
+    if len(key) != 32 or not hmac.compare_digest(hmac.new(key, ticket.encode("ascii"), "sha256").hexdigest(), signature):
+        return None
+    try:
+        data = json.loads(base64.urlsafe_b64decode(ticket + "=" * (-len(ticket) % 4)))
+        now = int(time.time())
+        if not isinstance(data, dict) or not isinstance(data.get("expires"), int) or not now <= data["expires"] <= now + 300:
+            return None
+        paths = data.get("paths")
+        if (isinstance(paths, list) and 1 <= len(paths) <= 12
+                and all(isinstance(p, str) and p.startswith("/") and p.isprintable()
+                        and len(p.encode()) <= 4096 for p in paths)):
+            return paths
+    except (ValueError, UnicodeError, TypeError):
+        pass
+    return None
+
+
 def serve(state, config):
     with (state / "server.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -204,6 +273,8 @@ def serve(state, config):
             srv.slots = threading.BoundedSemaphore(8)
             srv.reader = ["docker", "exec", "-i", "--user", config["user"], config["id"],
                           "python3", "-I", config["program"], "--read-request"]
+            srv.publisher = [*srv.reader[:-1], "--publish-candidates"]
+            srv.click_keys = state / "click-keys"
             atomic_write(portfile, str(srv.server_port).encode())
             atomic_write(state / "revision", revision.hex().encode())
             srv.daemon_threads = False
@@ -224,7 +295,25 @@ def serve(state, config):
     os.execv(sys.executable, [sys.executable, str(script), "--serve", str(state)])
 
 
-def install(container, payload, claude_root=None):
+def publish_on_click(request):
+    cid = request["container"]
+    if not re.fullmatch(r"[0-9a-f]{64}", cid) or not Path(request["root"]).is_absolute():
+        raise ValueError("Invalid container binding")
+    config = json.loads((Path.home() / ".local/share/cmux-devkit/container-links" / cid / "config.json").read_text())
+    if config["id"] != cid:
+        raise ValueError("The container registration has changed")
+    # Keep terminal text in one argv entry. docker exec uses neither the host nor the guest shell.
+    result = subprocess.run(["docker", "exec", "--user", config["user"], "--workdir", request["root"],
+                             cid, "python3", "-I", config["program"], "--", request["path"]],
+                            stdout=subprocess.PIPE, text=True, timeout=18)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    print(result.stdout.strip())
+
+
+def install(container, payload, claude_root=None, click_root=None, disable_claude_root=None, workspace=None):
+    if workspace is not None and (not click_root or not re.fullmatch(r"[0-9a-f]{32}", workspace)):
+        raise ValueError("Invalid workspace for native clicks")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", container):
         raise ValueError("Invalid Docker container name or ID")
     cid = docker("inspect", "--type", "container", "--format", "{{.Id}}", container, text=True).strip()
@@ -298,7 +387,13 @@ if p.is_symlink() or p.stat().st_uid!=os.getuid() or p.stat().st_mode&0o077: sys
 with tempfile.NamedTemporaryFile(dir=p, delete=False) as f: f.write(sys.argv[1].encode())
 os.replace(f.name,p/'port')"""
         docker("exec", cid, "python3", "-c", configure, str(port))
-        if claude_root:
+        if click_root:
+            if not Path(click_root).is_absolute():
+                raise ValueError("Click root must be an absolute path inside the container")
+            docker("exec", "--user", user, cid, "python3", "-c",
+                   "import os,sys; sys.exit(0 if os.path.isdir(sys.argv[1]) else 'Click root does not exist')", click_root)
+        if claude_root or disable_claude_root:
+            claude_root = claude_root or disable_claude_root
             if not Path(claude_root).is_absolute():
                 raise ValueError("Choose an absolute Claude project/ancestor directory in the container")
             rule = """# cmux container previews
@@ -309,19 +404,37 @@ When showing the user a file or directory they specifically asked to view, run `
 root = pathlib.Path(sys.argv[1])
 if not root.is_dir(): sys.exit('Claude directory not found')
 p = root / '.claude/rules/cmux-container-previews.md'
-p.parent.mkdir(parents=True, exist_ok=True)
 rule = sys.stdin.buffer.read()
 if p.is_symlink(): sys.exit('Existing Claude rule kept')
 if p.exists():
     current = p.read_bytes()
     if current != rule and hashlib.sha256(current).hexdigest() != '4ebc0daabde2d4beec37d11cab68355e1d6854c21345fbf13b15d6cec866a951':
         sys.exit('Existing Claude rule kept')
+if sys.argv[2] == 'disable':
+    if p.exists():
+        backup = root / '.claude/cmux-container-previews.md.disabled'
+        if backup.exists() or backup.is_symlink(): sys.exit('Backup exists; existing Claude rule kept')
+        p.rename(backup)
+        print('Disabled managed Claude rule:', p)
+    sys.exit(0)
+p.parent.mkdir(parents=True, exist_ok=True)
 with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as f: f.write(rule)
 os.chmod(f.name,0o644)
 os.replace(f.name,p)
 print(p)"""
-            print(docker("exec", "-i", cid, "python3", "-c", write_rule, claude_root, input=rule.encode()).decode().strip())
+            print(docker("exec", "-i", cid, "python3", "-c", write_rule, claude_root,
+                         "disable" if disable_claude_root else "install", input=rule.encode()).decode().strip())
         print(f"Installed {program} in {container}. Preview links use localhost:{port} in this cmux SSH workspace.")
+        if click_root:
+            details = {"container": cid, "port": port}
+            if workspace:
+                keydir = state / "click-keys"
+                keydir.mkdir(mode=0o700, exist_ok=True)
+                keyfile = keydir / workspace
+                if not keyfile.exists():
+                    atomic_write(keyfile, secrets.token_bytes(32))
+                details["key"] = keyfile.read_bytes().hex()
+            print(json.dumps(details))
 
 
 if __name__ == "__main__":
@@ -329,5 +442,9 @@ if __name__ == "__main__":
     if sys.argv[1] == "--serve":
         directory = Path(sys.argv[2])
         serve(directory, json.loads((directory / "config.json").read_text()))
+    elif sys.argv[1] == "--click-publish":
+        publish_on_click(json.load(sys.stdin))
+    elif sys.argv[1] == "--install":
+        install(payload=sys.stdin.buffer.read(), **json.loads(sys.argv[2]))
     else:
         install(sys.argv[1], sys.stdin.buffer.read(), sys.argv[2] if len(sys.argv) > 2 else None)
