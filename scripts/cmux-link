@@ -209,6 +209,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Print a clickable cmux SSH link to a container file or directory.")
     parser.add_argument("--read-request", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--publish-candidates", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("file", nargs="?")
     args = parser.parse_args()
     if args.read_request:
@@ -220,6 +221,17 @@ if __name__ == "__main__":
                 serve_file(req)
         except (OSError, ValueError):
             header(404)
+    elif args.publish_candidates:
+        for candidate in json.load(sys.stdin):
+            path = Path(candidate)
+            try:
+                if path.is_dir() or (path.suffix.lower() in TYPES and path.is_file()):
+                    print(publish(candidate))
+                    break
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+        else:
+            sys.exit(3)
     elif args.file:
         try:
             print(publish(args.file))

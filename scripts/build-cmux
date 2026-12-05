@@ -1,0 +1,51 @@
+#!/bin/bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+pin=12023d89feb5425c766ba05e8d8e4cfc176e3991
+repo="$root/.build/cmux-$pin"
+src=Sources/RemoteTerminalFilePreviewCoordinator.swift
+case "${1:-}" in
+  ""|--prepare-only) ;;
+  *) echo "Usage: $0 [--prepare-only]" >&2; exit 2 ;;
+esac
+if [[ ${1:-} != --prepare-only ]] && ! xcodebuild -version >/dev/null 2>&1; then
+  echo "Select a full Xcode 26 installation (DEVELOPER_DIR can point to its Contents/Developer)." >&2
+  exit 1
+fi
+mkdir -p "$root/.build"
+stage=$(mktemp -d "$root/.build/prepare.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+if [[ ! -d "$repo/.git" ]]; then
+  git init -q "$stage/cmux"
+  git -C "$stage/cmux" remote add origin https://github.com/manaflow-ai/cmux.git
+  git -C "$stage/cmux" fetch --depth 1 origin "$pin"
+  git -C "$stage/cmux" checkout -q --detach "$pin"
+  mv "$stage/cmux" "$repo"
+fi
+[[ $(git -C "$repo" rev-parse HEAD) == "$pin" ]] || { echo "Unexpected cmux revision in $repo" >&2; exit 1; }
+git -C "$repo" show "HEAD:$src" > "$stage/original"
+patch -s -F 0 -o "$stage/patched" "$stage/original" < "$root/native-click/cmux-0.65.2.patch"
+cat "$root/native-click/WorkspacePathPreview.swift" >> "$stage/patched"
+stamp="$repo/.git/devkit-preview.sha256"
+if ! cmp -s "$repo/$src" "$stage/patched"; then
+  digest=$(shasum -a 256 "$repo/$src" | cut -d' ' -f1)
+  if ! cmp -s "$repo/$src" "$stage/original" && [[ ! -f "$stamp" || $(cat "$stamp") != "$digest" ]]; then
+    echo "The coordinator in $repo has independent changes. Keep them before rebuilding." >&2
+    exit 1
+  fi
+  cp "$stage/patched" "$repo/$src"
+fi
+shasum -a 256 "$repo/$src" | cut -d' ' -f1 > "$stamp"
+if [[ ${1:-} == --prepare-only ]]; then
+  echo "$repo"
+  exit 0
+fi
+cd "$repo"
+release_app=/Applications/cmux.app
+release_client="$release_app/Contents/Resources/bin/cmux-tui"
+if [[ -z ${CMUX_TUI_CLIENT_LOCAL:-} && -z ${CMUX_TUI_CLIENT_MANIFEST_URL:-} && -x "$release_client" ]] &&
+   [[ $(plutil -extract CFBundleShortVersionString raw "$release_app/Contents/Info.plist") == 0.65.2 ]]; then
+  export CMUX_TUI_CLIENT_LOCAL="$release_client"
+fi
+./scripts/setup.sh
+CMUX_DEV_BACKEND_MODE=local ./scripts/reload.sh --tag devkit-preview --launch
