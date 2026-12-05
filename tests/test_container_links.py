@@ -59,3 +59,41 @@ class ContainerLink(unittest.TestCase):
         self.assertEqual(self.read(etag=full["etag"])[0]["status"], 304)
         self.path.write_bytes(b"new bytes")
         self.assertEqual(self.read(if_range=full["etag"], range="bytes=0-2")[0]["status"], 200)
+
+    def test_folder_link_scope_and_children(self):
+        folder = self.home / "reports"
+        folder.mkdir()
+        nested = folder / "sub"
+        nested.mkdir()
+        (nested / "video.mp4").write_bytes(b"abcd")
+        (folder / ".secret.md").write_text("hidden")
+        (folder / "escaped").symlink_to(self.home, target_is_directory=True)
+        (folder / "outside.md").symlink_to(self.path)
+        url = subprocess.check_output([sys.executable, PUBLISH, str(folder)], env=self.env, text=True).strip()
+        _, _, token, name, _ = urlsplit(url).path.split("/")
+        def child(*parts, **args):
+            return self.read(token=token, name=name, parts=list(parts), **args)
+        self.assertEqual(child()[0]["listing"], [["folder", "sub"]])
+        self.assertEqual(child("sub")[0]["listing"], [["file", "video.mp4"]])
+        self.assertEqual(child("sub", "video.mp4", range="bytes=1-2")[1], b"bc")
+        for path in [("..",), (".secret.md",), ("escaped", self.path.name), ("outside.md",)]:
+            self.assertEqual(child(*path)[0]["status"], 404)
+        self.assertEqual(self.read(token=token, name=name)[0]["status"], 404)
+        self.assertEqual(self.read(parts=[])[0]["status"], 404)
+        folder.rename(self.home/"old-reports")
+        folder.mkdir()
+        self.assertEqual(child()[0]["status"], 404)
+
+    def test_directory_url_and_listing_escape(self):
+        from urllib.parse import urlsplit
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "devkit"))
+        from container_bridge import listing_page, parse_target
+        root = "/d/" + "c"*48 + "/reports/"
+        for path in ["%2e%2e", "a%2Fb", ".env", "%00", "sub//a", "?page=0"]:
+            self.assertIsNone(parse_target(urlsplit(root + path)))
+        req = parse_target(urlsplit(root + "sub/?page=2"))
+        html = listing_page(req, {"listing": [["file", "<b>.md"]], "total": 250}).decode()
+        self.assertIn("&lt;b&gt;.md", html)
+        self.assertIn("%3Cb%3E.md", html)
+        self.assertIn("?page=3", html)
+        self.assertNotIn("<b>.md", html)

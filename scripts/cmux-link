@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """cmux-devkit container link publisher and read-only file worker."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -35,6 +36,7 @@ def directory():
 def database():
     db = sqlite3.connect(directory() / "links.sqlite", timeout=5)
     db.execute("CREATE TABLE IF NOT EXISTS link (token TEXT PRIMARY KEY, path TEXT UNIQUE, expires INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS folder (token TEXT PRIMARY KEY, path TEXT UNIQUE, expires INTEGER, dev INTEGER, ino INTEGER)")
     return db
 
 
@@ -48,21 +50,33 @@ def regular(path):
 
 def publish(filename):
     path = Path(filename).expanduser().resolve(strict=True)
-    if path.suffix.lower() not in TYPES:
+    folder = path.is_dir()
+    if not folder and path.suffix.lower() not in TYPES:
         raise ValueError("Choose Markdown, text, a supported image, media file or PDF")
-    with regular(path):
-        pass
+    if not folder:
+        with regular(path):
+            pass
     port = int((directory() / "port").read_text())
     db = database()
     try:
         with db:
             now = int(time.time())
             db.execute("DELETE FROM link WHERE expires <= ?", (now,))
-            db.execute("INSERT INTO link VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET expires=excluded.expires",
-                       (secrets.token_hex(24), str(path), now + WEEK))
-            token = db.execute("SELECT token FROM link WHERE path=?", (str(path),)).fetchone()[0]
+            db.execute("DELETE FROM folder WHERE expires <= ?", (now,))
+            params = (secrets.token_hex(24), str(path), now + WEEK)
+            if folder:
+                info = path.stat()
+                db.execute("DELETE FROM folder WHERE path=? AND (dev!=? OR ino!=?)", (str(path), info.st_dev, info.st_ino))
+                db.execute("INSERT INTO folder VALUES(?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET expires=excluded.expires",
+                           (*params, info.st_dev, info.st_ino))
+                token = db.execute("SELECT token FROM folder WHERE path=?", (str(path),)).fetchone()[0]
+            else:
+                db.execute("INSERT INTO link VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET expires=excluded.expires", params)
+                token = db.execute("SELECT token FROM link WHERE path=?", (str(path),)).fetchone()[0]
     finally:
         db.close()
+    if folder:
+        return f"http://localhost:{port}/d/{token}/{quote(path.name or 'root', safe='')}/"
     return f"http://localhost:{port}/{token}/{quote(path.name, safe='')}"
 
 
@@ -94,43 +108,117 @@ def serve_file(req):
         return
     path = Path(row[0])
     with regular(path) as f:
-        info = os.fstat(f.fileno())
-        size = info.st_size
-        identity = (info.st_dev, info.st_ino, size, info.st_mtime_ns, info.st_ctime_ns)
-        etag = '"' + hashlib.sha256(repr(identity).encode()).hexdigest() + '"'
-        if req.get("etag") == etag:
-            header(304, etag=etag)
+        send_bytes(req, path.name, f)
+
+
+def send_bytes(req, name, f):
+    info = os.fstat(f.fileno())
+    size = info.st_size
+    identity = (info.st_dev, info.st_ino, size, info.st_mtime_ns, info.st_ctime_ns)
+    etag = '"' + hashlib.sha256(repr(identity).encode()).hexdigest() + '"'
+    if req.get("etag") == etag:
+        header(304, etag=etag)
+        return
+    first, last, status = 0, size - 1, 200
+    if req.get("range") and req.get("if_range") in (None, "", etag):
+        try:
+            first, last = span(req["range"], size)
+        except ValueError:
+            header(416, size=size)
             return
-        first, last, status = 0, size - 1, 200
-        if req.get("range") and req.get("if_range") in (None, "", etag):
-            try:
-                first, last = span(req["range"], size)
-            except ValueError:
-                header(416, size=size)
+        status = 206
+    header(status, size=size, first=first, last=last, etag=etag, kind=TYPES[Path(name).suffix.lower()])
+    if req["method"] == "GET":
+        remaining = last - first + 1
+        f.seek(first)
+        while remaining:
+            data = f.read(min(256 * 1024, remaining))
+            if not data:
+                # A short response signals the interrupted transfer to the browser.
                 return
-            status = 206
-        header(status, size=size, first=first, last=last, etag=etag, kind=TYPES[path.suffix.lower()])
-        if req["method"] == "GET":
-            remaining = last - first + 1
-            f.seek(first)
-            while remaining:
-                data = f.read(min(256 * 1024, remaining))
-                if not data:
-                    raise IOError("File changed while reading")
-                sys.stdout.buffer.write(data)
-                remaining -= len(data)
+            sys.stdout.buffer.write(data)
+            remaining -= len(data)
+
+
+def visible(name):
+    return (bool(name) and not name.startswith(".") and "/" not in name
+            and name.isprintable() and len(os.fsencode(name)) <= 255)
+
+
+@contextlib.contextmanager
+def descend(row, parts):
+    opts = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(row[0], opts)
+    try:
+        root = os.fstat(fd)
+        if (root.st_dev, root.st_ino) != tuple(row[1:]):
+            raise FileNotFoundError
+        for i, name in enumerate(parts):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK if i == len(parts) - 1 else opts
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def directory_request(req):
+    db = database()
+    try:
+        row = db.execute("SELECT path,dev,ino FROM folder WHERE token=? AND expires>?",
+                         (req["token"], time.time())).fetchone()
+    finally:
+        db.close()
+    parts = req["parts"]
+    if (not row or (Path(row[0]).name or "root") != req["name"]
+            or not all(visible(part) for part in parts)):
+        header(404)
+        return
+    with descend(row, parts) as fd:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+            items = []
+            with os.scandir(fd) as files:
+                for entry in files:
+                    if not visible(entry.name):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        kind = "folder"
+                    elif entry.is_file(follow_symlinks=False):
+                        kind = "file" if Path(entry.name).suffix.lower() in TYPES else "other"
+                    else:
+                        continue
+                    items.append((kind, entry.name))
+            items.sort(key=lambda item: (item[0] != "folder", item[1].casefold(), item[1]))
+            page = req.get("page", 1)
+            start = (page - 1) * 100
+            if page > 1 and start >= len(items):
+                header(404)
+                return
+            header(200, listing=items[start:start + 100], total=len(items))
+        elif (parts and not req.get("trailing") and stat.S_ISREG(mode)
+              and Path(parts[-1]).suffix.lower() in TYPES):
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                send_bytes(req, parts[-1], f)
+        else:
+            header(404)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
-    parser = argparse.ArgumentParser(description="Print a clickable cmux SSH link to one container file.")
+    parser = argparse.ArgumentParser(description="Print a clickable cmux SSH link to a container file or directory.")
     parser.add_argument("--read-request", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("file", nargs="?")
     args = parser.parse_args()
     if args.read_request:
         try:
-            serve_file(json.load(sys.stdin))
-        except (FileNotFoundError, PermissionError, IsADirectoryError):
+            req = json.load(sys.stdin)
+            if "parts" in req:
+                directory_request(req)
+            else:
+                serve_file(req)
+        except (OSError, ValueError):
             header(404)
     elif args.file:
         try:
@@ -138,4 +226,4 @@ if __name__ == "__main__":
         except (OSError, ValueError, sqlite3.Error) as exc:
             sys.exit(str(exc))
     else:
-        parser.error("pass a file to publish")
+        parser.error("pass a file or directory to publish")

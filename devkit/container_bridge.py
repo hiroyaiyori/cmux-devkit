@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import http.server
+from html import escape
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,70 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
+
+
+def component(value):
+    name = unquote(value, errors="strict")
+    if not name or "/" in name or name in (".", "..") or not name.isprintable():
+        raise ValueError("Invalid path component")
+    return name
+
+
+def parse_target(url):
+    if url.netloc or len(url.path) > 8192:
+        return None
+    try:
+        simple = re.fullmatch(r"/([0-9a-f]{48})/([^/]+)", url.path)
+        if simple and not url.query:
+            return {"token": simple[1], "name": component(simple[2])}
+        path = url.path.rstrip("/").split("/")
+        if (len(path) < 4 or path[:2] != ["", "d"] or not re.fullmatch(r"[0-9a-f]{48}", path[2])
+                or (url.query and not re.fullmatch(r"page=[1-9][0-9]{0,7}", url.query))):
+            return None
+        parts = [component(x) for x in path[4:]]
+        if any(x.startswith(".") for x in parts):
+            return None
+        return {"token": path[2], "name": component(path[3]), "parts": parts,
+                "page": int(url.query[5:]) if url.query else 1, "trailing": url.path.endswith("/")}
+    except (ValueError, UnicodeError):
+        return None
+
+
+def listing_page(req, meta):
+    segments = [req["name"], *req["parts"]]
+    prefix = "/d/" + req["token"]
+    crumbs = []
+    for segment in segments:
+        prefix += "/" + quote(segment, safe="")
+        crumbs.append(f'<a href="{prefix}/">{escape(segment)}</a>')
+    rows = []
+    for kind, name in meta["listing"]:
+        if kind not in ("folder", "file", "other") or not name or name.startswith(".") or "/" in name:
+            continue
+        label = escape(name)
+        if kind == "other":
+            rows.append(f'<li class="other">{label}</li>')
+        else:
+            suffix = "/" if kind == "folder" else ""
+            href = prefix + "/" + quote(name, safe="") + suffix
+            rows.append(f'<li><a href="{href}">{label}{suffix}</a></li>')
+    page = req["page"]
+    pages = []
+    if page > 1:
+        pages.append(f'<a href="{prefix}/?page={page-1}">前の100件</a>')
+    if page * 100 < int(meta["total"]):
+        pages.append(f'<a href="{prefix}/?page={page+1}">次の100件</a>')
+    css = """html{color-scheme:light dark;font:16px system-ui}body{max-width:60rem;margin:3rem auto;padding:0 1.5rem}
+nav,footer{display:flex;gap:.6rem;flex-wrap:wrap}h1{font-size:1.5rem;overflow-wrap:anywhere}ul{padding:0;list-style:none}
+li{border-bottom:1px solid color-mix(in srgb,currentColor 16%,transparent);padding:.48rem .1rem;overflow-wrap:anywhere}
+a{color:LinkText;text-underline-offset:.18em}.other{opacity:.65}"""
+    title = escape(segments[-1])
+    html = (f'<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{title}</title><style>{css}</style><nav>{" / ".join(crumbs)}</nav><h1>{title}</h1>'
+            + ("<ul>" + "".join(rows) + "</ul>" if rows else "<p>表示できる項目はありません。</p>")
+            + "<footer>" + " ".join(pages) + "</footer></html>")
+    return html.encode()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -25,23 +89,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(403)
             return
         url = urlsplit(self.path)
-        match = re.fullmatch(r"/([0-9a-f]{48})/([^/]+)", url.path)
-        if not match or url.query or url.netloc:
+        req = parse_target(url)
+        if req is None:
             self.send_error(404)
             return
         if not self.server.slots.acquire(blocking=False):
             self.send_error(503)
             return
         try:
-            self.proxy(match.group(1), unquote(match.group(2)))
+            self.proxy(req)
         finally:
             self.server.slots.release()
 
     do_GET = do_HEAD = handle_file
 
-    def proxy(self, token, name):
-        request = {"method": self.command, "token": token, "name": name, "range": self.headers.get("Range"),
-                   "if_range": self.headers.get("If-Range"), "etag": self.headers.get("If-None-Match")}
+    def proxy(self, request):
+        request.update(method=self.command, range=self.headers.get("Range"),
+                       if_range=self.headers.get("If-Range"), etag=self.headers.get("If-None-Match"))
         sent = False
         proc = None
         try:
@@ -49,10 +113,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     stderr=subprocess.DEVNULL)
             proc.stdin.write(json.dumps(request).encode())
             proc.stdin.close()
-            meta = json.loads(proc.stdout.readline(2048))
+            meta = json.loads(proc.stdout.readline(220_000))
             status = meta["status"]
             if status not in (200, 206, 304, 416):
                 self.send_error(404, "File unavailable or link expired")
+                return
+            if "parts" in request and "listing" in meta:
+                body = listing_page(request, meta)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+                self.end_headers()
+                sent = True
+                if self.command == "GET":
+                    self.wfile.write(body)
                 return
             etag = meta.get("etag", "")
             if status != 416 and not re.fullmatch(r'"[a-f0-9]{64}"', etag):
@@ -128,21 +205,22 @@ def serve(state, config):
             srv.reader = ["docker", "exec", "-i", "--user", config["user"], config["id"],
                           "python3", "-I", config["program"], "--read-request"]
             atomic_write(portfile, str(srv.server_port).encode())
+            atomic_write(state / "revision", revision.hex().encode())
             srv.daemon_threads = False
             srv.timeout = 2
             check_at = 0
             while True:
                 srv.handle_request()
-                if time.monotonic() < check_at:
-                    continue
                 if hashlib.sha256(script.read_bytes()).digest() != revision:
                     break
+                if time.monotonic() < check_at:
+                    continue
                 # Stop abandoned bridges after a container is removed.
-                probe = subprocess.run(["docker", "inspect", "--type", "container", config["id"]],
+                probe = subprocess.run(["docker", "inspect", "--type", "container", "--format", "{{.Id}}", config["id"]],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
                 if probe.returncode and b"No such" in probe.stderr:
                     return
-                check_at = time.monotonic() + 30
+                check_at = time.monotonic() + 120
     os.execv(sys.executable, [sys.executable, str(script), "--serve", str(state)])
 
 
@@ -201,6 +279,16 @@ print(dst)
                 time.sleep(.05)
             else:
                 raise RuntimeError("Preview bridge startup timed out")
+        version = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        for _ in range(225):
+            try:
+                if (state / "revision").read_text() == version:
+                    break
+            except FileNotFoundError:
+                pass
+            time.sleep(.2)
+        else:
+            raise RuntimeError("Preview bridge has not finished reloading; run the installer again")
         port = int((state / "port").read_text())
         configure = """import os, pathlib, sys, tempfile
 os.umask(0o077)
@@ -215,15 +303,19 @@ os.replace(f.name,p/'port')"""
                 raise ValueError("Choose an absolute Claude project/ancestor directory in the container")
             rule = """# cmux container previews
 
-When showing the user an artifact they asked to view, run `cmux-link -- FILE` from the file's actual working directory and include the exact returned URL in your response. Use this for supported Markdown reports, images, videos, audio and PDFs. Keep the original path alongside it when helpful. Offer only the requested artifact and keep the preview URL in this conversation.
+When showing the user a file or directory they specifically asked to view, run `cmux-link -- PATH` from its actual working directory and include the exact returned URL in your response. Use this for supported Markdown reports, images, videos, audio and PDFs. Keep the original path alongside it when helpful. Only link a directory when the user asks to browse that directory. Offer only the requested artifact and keep the preview URL in this conversation.
 """
-            write_rule = """import os, pathlib, sys, tempfile
+            write_rule = """import hashlib, os, pathlib, sys, tempfile
 root = pathlib.Path(sys.argv[1])
 if not root.is_dir(): sys.exit('Claude directory not found')
 p = root / '.claude/rules/cmux-container-previews.md'
 p.parent.mkdir(parents=True, exist_ok=True)
 rule = sys.stdin.buffer.read()
-if p.is_symlink() or (p.exists() and p.read_bytes() != rule): sys.exit('Existing Claude rule kept')
+if p.is_symlink(): sys.exit('Existing Claude rule kept')
+if p.exists():
+    current = p.read_bytes()
+    if current != rule and hashlib.sha256(current).hexdigest() != '4ebc0daabde2d4beec37d11cab68355e1d6854c21345fbf13b15d6cec866a951':
+        sys.exit('Existing Claude rule kept')
 with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as f: f.write(rule)
 os.chmod(f.name,0o644)
 os.replace(f.name,p)
