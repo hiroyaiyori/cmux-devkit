@@ -65,22 +65,26 @@ jobs:
           export CMUX_SKIP_ZIG_BUILD=1
           log=/tmp/cmux-reload-devkit-preview.log
           touch "$log"
-          tail -n 0 -F "$log" &
+          tail -n 0 -F "$log" | awk '/^SwiftCompile / { if (++swift % 200 == 1) { print; fflush() } } /error:|^\*\* BUILD|^Resolve Package Graph|^Ld / { print; fflush() }' &
           log_reader=$!
           trap 'kill "$log_reader" 2>/dev/null || true' EXIT
-          ./scripts/reload.sh --tag devkit-preview --build-only
+          if ! ./scripts/reload.sh --tag devkit-preview --no-global-cli-links > "$RUNNER_TEMP/reload-output" 2>&1; then
+            grep -E 'error:|fatal:|failed|No space left' "$log" | tail -60 || true
+            tail -20 "$RUNNER_TEMP/reload-output"
+            exit 1
+          fi
+          tail -15 "$RUNNER_TEMP/reload-output"
       - name: Test the DevKit registration and preview handlers
         run: python3 -m unittest discover -s tests -q
       - name: Package the Apple Silicon app
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          apps=("$RUNNER_TEMP/devkit-derived/Build/Products/Debug"/.cmux\ DEV\ devkit-preview.reload-*.app)
-          [[ ${#apps[@]} == 1 ]]
+          built="$RUNNER_TEMP/devkit-derived/Build/Products/Debug/cmux DEV devkit-preview.app"
+          test -d "$built"
           mkdir -p "$RUNNER_TEMP/package"
           app="$RUNNER_TEMP/package/cmux DEV devkit-preview.app"
-          ditto "${apps[0]}" "$app"
+          mv "$built" "$app"
           install -m 755 "$RUNNER_TEMP/ghostty-cli" "$app/Contents/Resources/bin/ghostty"
           plist="$app/Contents/Info.plist"
           test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.cmuxterm.app.debug.devkit.preview
