@@ -35,6 +35,21 @@ Git Graph は初めて必要になったときに起動し、ワークスペー�
 
 ## コンテナ内のファイルをクリックで見る
 
+### DevKit 版 cmux の ⌘クリック
+
+herdr に表示された `tmp/reports/result.md`、`/usr/src/app/output/full_vid.mp4`、`./output/` を **⌘クリック**すると、クリック元の cmux ペインにブラウザタブが開きます。herdr がマウスを捕捉する場合は **⌘⇧クリック**を使います。相対パスは登録したコンテナディレクトリが基準です。動画は必要なバイト範囲から読み込みます。Mac のアクセシビリティ許可、OCR、Claude の設定は不要です。
+
+1. Apple Silicon Mac では、GitHub Actions の「Build native path preview」で成功した実行を開き、Artifacts の `cmux-devkit-arm64` をダウンロードします。展開先で `shasum -a 256 -c cmux-devkit-arm64.sha256` を実行し、内側の ZIP から `cmux DEV devkit-preview.app` を取り出して開きます。ソースから作る場合は Xcode（Metal Toolchain を含む）、Zig、Rust を用意し、クローンで `bash scripts/build-cmux` を実行します。
+2. **開いた DevKit 版 cmux の Mac ローカルタブ**で、DevKit のクローンに移動して以下を実行します。`my-dev` は SSH 接続名、`backend` はコンテナ名か ID、`/app` はコンテナ内のプロジェクトルートに置き換えます。
+
+   ```sh
+   python3 container-links my-dev backend --connect --click-root /app --native-only
+   ```
+
+`--connect` は同じウインドウの該当 SSH ワークスペースを再利用し、初回は作成します。同じ接続先が複数ある場合は `cmux --json --id-format uuids list-workspaces` で一覧を見て、`--connect` を `--workspace UUID` に置き換えてください。コンテナを作り直したときは手順 2 を繰り返します。登録先でパスが見つからないと、開いたタブに 404 が表示されます。
+
+### cmux-link で開く
+
 Mac のクローンで、Docker を操作できる SSH 接続名と実行中のコンテナ名を指定します。SSH ホストとコンテナには Python 3 が必要です。
 
 ```sh

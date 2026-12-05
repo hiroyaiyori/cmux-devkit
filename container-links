@@ -24,19 +24,24 @@ rules = parser.add_mutually_exclusive_group()
 rules.add_argument("--claude-root", help="container directory under which Claude Code should offer preview links")
 rules.add_argument("--disable-claude-root", help="disable this installer’s previous Claude rule in a container directory")
 parser.add_argument("--click-root", help="resolve relative paths from the DevKit preview menu inside this container directory")
-parser.add_argument("--workspace", help="cmux SSH workspace UUID to bind (default: active workspace)")
+target = parser.add_mutually_exclusive_group()
+target.add_argument("--workspace", help="cmux SSH workspace UUID to bind (default: active workspace)")
+target.add_argument("--connect", action="store_true", help="reuse an SSH workspace for this host in the current window, or create one")
 parser.add_argument("--native-only", action="store_true", help="register native command-click without starting the Mac menu helper")
 args = parser.parse_args()
-if args.workspace and not args.click_root:
-    parser.error("--workspace requires --click-root")
+if (args.workspace or args.connect) and not args.click_root:
+    parser.error("--workspace and --connect require --click-root")
 if args.native_only and not args.click_root:
     parser.error("--native-only requires --click-root")
 if args.click_root:
     if not Path(args.click_root).is_absolute():
         parser.error("--click-root needs an absolute container directory")
     try:
-        workspace, host, _ = Cmux().context(args.workspace)
-    except (RuntimeError, OSError, ValueError) as exc:
+        ssh(args.ssh_host)  # Validate the alias before opening a workspace.
+        api = Cmux()
+        workspace_id = api.workspace_for_host(args.ssh_host) if args.connect else args.workspace
+        workspace, host, _ = api.context(workspace_id)
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         sys.exit(str(exc))
     if host != args.ssh_host:
         parser.error("Select the cmux workspace for this SSH host or specify its UUID with --workspace")
