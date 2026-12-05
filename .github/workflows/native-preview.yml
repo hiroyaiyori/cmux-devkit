@@ -1,0 +1,85 @@
+name: Build native path preview
+on:
+  push:
+    branches: [build/native-path-preview]
+    paths:
+      - 'native-click/**'
+      - '.github/workflows/native-preview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: manaflow-ai/cmux
+          ref: 12023d89feb5425c766ba05e8d8e4cfc176e3991
+          path: upstream
+          persist-credentials: false
+      - name: Apply DevKit preview and prepare toolchains
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --check ../native-click/cmux-0.65.2.patch
+          git apply ../native-click/cmux-0.65.2.patch
+          cat ../native-click/WorkspacePathPreview.swift >> Sources/RemoteTerminalFilePreviewCoordinator.swift
+          git submodule update --init --recursive --jobs 4
+          source scripts/ghostty-zig-version.sh
+          version=$(ghostty_minimum_zig_version "$PWD")
+          python3 -m venv "$RUNNER_TEMP/zig-tools"
+          "$RUNNER_TEMP/zig-tools/bin/pip" install --only-binary=:all: "ziglang==$version"
+          "$RUNNER_TEMP/zig-tools/bin/python" -c 'from importlib.metadata import distribution; print(distribution("ziglang").locate_file("ziglang"))' >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Build tagged cmux
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/setup.sh
+          export CMUX_DEV_BACKEND_MODE=local CMUX_DERIVED_DATA="$RUNNER_TEMP/devkit-derived"
+          ./scripts/reload.sh --tag devkit-preview --build-only
+      - name: Package the Apple Silicon app
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=("$RUNNER_TEMP/devkit-derived/Build/Products/Debug"/.cmux\ DEV\ devkit-preview.reload-*.app)
+          [[ ${#apps[@]} == 1 ]]
+          mkdir -p "$RUNNER_TEMP/package"
+          app="$RUNNER_TEMP/package/cmux DEV devkit-preview.app"
+          ditto "${apps[0]}" "$app"
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.cmuxterm.app.debug.devkit.preview
+          python3 - "$plist" <<'PY'
+          import os, pathlib, plistlib, sys
+          path = pathlib.Path(sys.argv[1])
+          info = plistlib.loads(path.read_bytes())
+          env = info.get("LSEnvironment", {})
+          for key, value in list(env.items()):
+              if isinstance(value, str) and any(loc in value for loc in (os.environ["HOME"], os.environ["RUNNER_TEMP"])):
+                  del env[key]
+          env["CMUX_SOCKET_MODE"] = "cmuxOnly"
+          path.write_bytes(plistlib.dumps(info))
+          PY
+          codesign --force --sign - --preserve-metadata=identifier,entitlements,flags "$app"
+          codesign --verify --strict "$app"
+          ditto -c -k --keepParent "$app" cmux-devkit-arm64.zip
+          shasum -a 256 cmux-devkit-arm64.zip > cmux-devkit-arm64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cmux-devkit-arm64
+          path: |
+            cmux-devkit-arm64.zip
+            cmux-devkit-arm64.sha256
+          retention-days: 7
+          compression-level: 0
